@@ -1,0 +1,616 @@
+ * ============================================================================
+ *  MICROMOUSE - FLOOD FILL (SEM ENCODERS)
+ * ============================================================================
+ *  Hardware:
+ *    - ESP32 (Arduino core 2.x ou 3.x)
+ *    - 3x VL53L0X  (esquerda, frente, direita)  -> I2C0 (Wire)
+ *    - MPU6050     (giroscopio eixo Z)          -> I2C1 (Wire1)
+ *    - Ponte H TB6612FNG
+ *    - 2x motor N20 6V 200RPM
+ *
+ *  Bibliotecas (Library Manager):
+ *    - "VL53L0X" by Pololu (versao >= 1.3.0, tem setBus())
+ *
+ *  Estrategia sem encoders:
+ *    - GIRO: integra a velocidade angular do MPU6050 (controle PD no angulo).
+ *    - RETA: mantem o angulo com o giroscopio (PD) e usa os sensores laterais
+ *            para centralizar. A distancia de 1 celula e obtida por:
+ *               a) sensor frontal, se ha parede no fim da celula; ou
+ *               b) tempo calibrado (CELL_TIME_MS), caso contrario.
+ *    - O gyro roda em uma task propria (core 0) a ~1 kHz, por isso fica em
+ *      um barramento I2C separado dos VL53L0X (que ficam em Wire).
+ *
+ *  Convencoes:
+ *    - Direcoes: 0=Norte(+y) 1=Leste(+x) 2=Sul(-y) 3=Oeste(-x)
+ *    - Mouse inicia na celula (0,0), no centro, olhando para o Norte.
+ *    - Angulo positivo = anti-horario (esquerda).
+ *
+ *  Ligacoes:
+ *    VL53L0X : SDA=21  SCL=22  XSHUT_E=16  XSHUT_F=17  XSHUT_D=23
+ *    MPU6050 : SDA=18  SCL=19
+ *    TB6612  : AIN1=26 AIN2=27 PWMA=25 | BIN1=32 BIN2=33 PWMB=14 | STBY=13
+ *    Botao   : GPIO4 -> GND (usa pull-up interno)
+ *    LED     : GPIO2
+ *
+ *  Modos de teste (MODO): 0 = labirinto, 1 = ler sensores,
+ *                         2 = testar giros, 3 = testar reta (5 celulas)
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <VL53L0X.h>
+
+#define MODO          0
+#define DEBUG_SERIAL  1
+
+// ============================== PINAGEM ====================================
+#define I2C0_SDA 21
+#define I2C0_SCL 22
+#define I2C1_SDA 18
+#define I2C1_SCL 19
+
+#define XSHUT_ESQ 16
+#define XSHUT_FRE 17
+#define XSHUT_DIR 23
+
+#define PIN_STBY 13
+#define PIN_AIN1 26
+#define PIN_AIN2 27
+#define PIN_PWMA 25
+#define PIN_BIN1 32
+#define PIN_BIN2 33
+#define PIN_PWMB 14
+
+#define PIN_BTN  4
+#define PIN_LED  2
+
+// ============================== MOTORES ====================================
+#define PWM_FREQ   20000
+#define PWM_RES    8
+#define CH_A       0       // usado apenas no core 2.x
+#define CH_B       1
+
+// Motores de 6V: se a bateria for 2S (7.4V), limite o PWM a ~6/7.4*255 = 206
+#define MOTOR_PWM_LIMIT 200
+
+const bool MOTOR_ESQ_INVERTIDO = false;   // troque se girar ao contrario
+const bool MOTOR_DIR_INVERTIDO = false;
+
+// ============================== GIROSCOPIO =================================
+#define MPU_ADDR   0x68
+#define GYRO_LSB   65.5f   // +-500 dps
+const float GYRO_SINAL = 1.0f;   // use -1.0f se o chip estiver montado de cabeca p/ baixo
+
+// ============================== SENSORES ===================================
+#define SENS_ESQ 0
+#define SENS_FRE 1
+#define SENS_DIR 2
+
+// ===================== GEOMETRIA (AJUSTE AO SEU ROBO) ======================
+const int CELL_MM            = 180;  // tamanho da celula
+const int FRONT_CENTER_MM    = 50;   // leitura frontal com o mouse centrado e parede a frente
+const int SIDE_CENTER_MM     = 50;   // leitura lateral com o mouse centrado entre paredes
+const int SIDE_WALL_MM       = 100;  // < isto  => ha parede lateral
+const int FRONT_WALL_MM      = 120;  // < isto  => ha parede frontal
+const int FRONT_EMERGENCY_MM = 22;   // parada de emergencia
+const int BRAKE_ADVANCE_MM   = 5;    // antecipa a frenagem (compensa latencia)
+
+// ===================== PERFIS DE VELOCIDADE (CALIBRAR) =====================
+// tempoCelulaMs = tempo para percorrer 180mm com esse PWM (incluindo rampa)
+struct Perfil { int pwm; uint16_t tempoCelulaMs; };
+Perfil PERFIL_BUSCA  = {150, 1300};
+Perfil PERFIL_RAPIDO = {200,  950};
+
+const int   PWM_MIN_RETA = 70;
+const int   RAMPA_MS     = 150;
+
+// ===================== GANHOS DE CONTROLE (SINTONIZAR) =====================
+// Reta: steer = KP*(angAlvo-ang) - KD*taxa
+const float KP_HEAD   = 4.0f;
+const float KD_HEAD   = 0.12f;
+const float K_WALL    = 0.15f;   // graus de correcao por mm de erro lateral
+const float WALL_ADJ_MAX_DEG = 10.0f;
+const int   STEER_MAX = 80;
+
+// Giro em eixo
+const float TURN_KP        = 2.5f;
+const float TURN_KD        = 0.08f;
+const int   TURN_MIN_PWM   = 70;
+const int   TURN_MAX_PWM   = 150;
+const float TURN_TOL_DEG   = 1.5f;
+const uint16_t TURN_TIMEOUT_MS = 1800;
+
+const int BRAKE_MS = 60;
+
+// ============================== LABIRINTO ==================================
+#define MAZE 16
+enum { N = 0, E = 1, S = 2, W = 3 };
+const int8_t DX[4] = { 0, 1, 0, -1 };
+const int8_t DY[4] = { 1, 0, -1, 0 };
+
+uint8_t wallMap[MAZE][MAZE];   // bitmask: bit d = parede na direcao d
+uint8_t distMap[MAZE][MAZE];
+
+int px = 0, py = 0;            // posicao do rato
+int heading = N;               // direcao do rato
+
+// ============================== GLOBAIS ====================================
+VL53L0X tof[3];
+const uint8_t XSHUT_PINS[3] = { XSHUT_ESQ, XSHUT_FRE, XSHUT_DIR };
+
+volatile float gAngle = 0.0f;  // graus (integrado)
+volatile float gRate  = 0.0f;  // graus/s
+float gBias = 0.0f;
+
+struct Dist3 { uint16_t e, f, d; };
+
+// ===========================================================================
+//  UTILIDADES
+// ===========================================================================
+void ledBlink(int n, int ms) {
+  for (int i = 0; i < n; i++) {
+    digitalWrite(PIN_LED, HIGH); delay(ms);
+    digitalWrite(PIN_LED, LOW);  delay(ms);
+  }
+}
+
+void erroFatal(const char* msg) {
+  Serial.println(msg);
+  while (true) ledBlink(1, 80);
+}
+
+// ===========================================================================
+//  MOTORES (TB6612FNG)
+// ===========================================================================
+void pwmInit(uint8_t pin, uint8_t ch) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(pin, PWM_FREQ, PWM_RES);
+#else
+  ledcSetup(ch, PWM_FREQ, PWM_RES);
+  ledcAttachPin(pin, ch);
+#endif
+}
+
+void pwmWrite(uint8_t pin, uint8_t ch, uint8_t duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(pin, duty);
+#else
+  ledcWrite(ch, duty);
+#endif
+}
+
+void driveMotor(uint8_t in1, uint8_t in2, uint8_t pwmPin, uint8_t ch, int v) {
+  if (v > 0)      { digitalWrite(in1, HIGH); digitalWrite(in2, LOW);  }
+  else if (v < 0) { digitalWrite(in1, LOW);  digitalWrite(in2, HIGH); v = -v; }
+  else            { digitalWrite(in1, HIGH); digitalWrite(in2, HIGH); v = 255; } // freio
+  pwmWrite(pwmPin, ch, (uint8_t)v);
+}
+
+// l, r em [-255, 255]. Positivo = frente.
+void motorSet(int l, int r) {
+  l = constrain(l, -MOTOR_PWM_LIMIT, MOTOR_PWM_LIMIT);
+  r = constrain(r, -MOTOR_PWM_LIMIT, MOTOR_PWM_LIMIT);
+  if (MOTOR_ESQ_INVERTIDO) l = -l;
+  if (MOTOR_DIR_INVERTIDO) r = -r;
+  driveMotor(PIN_AIN1, PIN_AIN2, PIN_PWMA, CH_A, l);
+  driveMotor(PIN_BIN1, PIN_BIN2, PIN_PWMB, CH_B, r);
+}
+
+void motorBrake(int ms = BRAKE_MS) {
+  motorSet(0, 0);   // freio por curto
+  delay(ms);
+}
+
+void motorInit() {
+  pinMode(PIN_STBY, OUTPUT); digitalWrite(PIN_STBY, LOW);
+  pinMode(PIN_AIN1, OUTPUT); pinMode(PIN_AIN2, OUTPUT);
+  pinMode(PIN_BIN1, OUTPUT); pinMode(PIN_BIN2, OUTPUT);
+  pwmInit(PIN_PWMA, CH_A);
+  pwmInit(PIN_PWMB, CH_B);
+  motorSet(0, 0);
+  digitalWrite(PIN_STBY, HIGH);
+}
+
+// ===========================================================================
+//  MPU6050 (Wire1) + TASK DE INTEGRACAO
+// ===========================================================================
+bool mpuWrite(uint8_t reg, uint8_t val) {
+  Wire1.beginTransmission(MPU_ADDR);
+  Wire1.write(reg);
+  Wire1.write(val);
+  return Wire1.endTransmission() == 0;
+}
+
+bool mpuReadGzRaw(int16_t &raw) {
+  Wire1.beginTransmission(MPU_ADDR);
+  Wire1.write(0x47);                       // GYRO_ZOUT_H
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom((uint8_t)MPU_ADDR, (uint8_t)2) != 2) return false;
+  raw = (int16_t)((Wire1.read() << 8) | Wire1.read());
+  return true;
+}
+
+bool mpuInit() {
+  Wire1.begin(I2C1_SDA, I2C1_SCL, 400000);
+  if (!mpuWrite(0x6B, 0x00)) return false;   // acorda
+  delay(100);
+  mpuWrite(0x6B, 0x01);                      // clock = PLL gyro X
+  mpuWrite(0x1A, 0x03);                      // DLPF ~44 Hz
+  mpuWrite(0x1B, 0x08);                      // +-500 dps
+  return true;
+}
+
+// Rato PARADO durante a calibracao!
+void mpuCalibrar(int amostras = 800) {
+  double soma = 0; int n = 0;
+  for (int i = 0; i < amostras; i++) {
+    int16_t raw;
+    if (mpuReadGzRaw(raw)) { soma += raw / GYRO_LSB; n++; }
+    delay(2);
+  }
+  gBias = (n > 0) ? (float)(soma / n) : 0.0f;
+  Serial.printf("Bias gyro Z: %.3f dps\n", gBias);
+}
+
+void gyroTask(void*) {
+  uint32_t last = micros();
+  for (;;) {
+    int16_t raw;
+    if (mpuReadGzRaw(raw)) {
+      uint32_t now = micros();
+      float dt = (now - last) * 1e-6f;
+      last = now;
+      float rate = GYRO_SINAL * (raw / GYRO_LSB) - GYRO_SINAL * gBias;
+      if (fabsf(rate) < 0.1f) rate = 0.0f;   // zona morta
+      gRate = rate;
+      gAngle = gAngle + rate * dt;
+    }
+    vTaskDelay(1);
+  }
+}
+
+inline float getAngle() { return gAngle; }
+inline float getRate()  { return gRate;  }
+
+// ===========================================================================
+//  VL53L0X (Wire)
+// ===========================================================================
+bool sensoresInit() {
+  Wire.begin(I2C0_SDA, I2C0_SCL, 400000);
+
+  // Desliga todos
+  for (int i = 0; i < 3; i++) {
+    pinMode(XSHUT_PINS[i], OUTPUT);
+    digitalWrite(XSHUT_PINS[i], LOW);
+  }
+  delay(10);
+
+  // Liga um por vez e troca o endereco
+  for (int i = 0; i < 3; i++) {
+    // Libera o pino (o modulo tem pull-up). Se o seu modulo nao tiver,
+    // troque por: pinMode(pin, OUTPUT); digitalWrite(pin, HIGH);
+    pinMode(XSHUT_PINS[i], INPUT);
+    delay(10);
+    tof[i].setBus(&Wire);
+    tof[i].setTimeout(100);
+    if (!tof[i].init()) return false;
+    tof[i].setAddress(0x30 + i);
+    tof[i].setMeasurementTimingBudget(20000);   // 20 ms (~45 Hz)
+    tof[i].startContinuous();
+  }
+  return true;
+}
+
+uint16_t lerSensor(int i) {
+  uint16_t v = tof[i].readRangeContinuousMillimeters();
+  if (tof[i].timeoutOccurred() || v > 8000) v = 8190;
+  return v;
+}
+
+Dist3 lerDistancias() {
+  Dist3 d;
+  d.e = lerSensor(SENS_ESQ);
+  d.f = lerSensor(SENS_FRE);
+  d.d = lerSensor(SENS_DIR);
+  return d;
+}
+
+// ===========================================================================
+//  MOVIMENTO
+// ===========================================================================
+
+// Gira 'deg' graus em eixo (positivo = esquerda) usando o giroscopio.
+void girarPor(float deg) {
+  float alvo = getAngle() + deg;
+  uint32_t t0 = millis(), okDesde = 0;
+
+  while (millis() - t0 < TURN_TIMEOUT_MS) {
+    float err = alvo - getAngle();
+    float out = TURN_KP * err - TURN_KD * getRate();
+
+    if (fabsf(err) > TURN_TOL_DEG) {
+      if (fabsf(out) < TURN_MIN_PWM) out = (out >= 0) ? TURN_MIN_PWM : -TURN_MIN_PWM;
+    } else {
+      out = 0;
+    }
+    out = constrain(out, -TURN_MAX_PWM, TURN_MAX_PWM);
+
+    if (fabsf(err) < TURN_TOL_DEG && fabsf(getRate()) < 10.0f) {
+      if (!okDesde) okDesde = millis();
+      if (millis() - okDesde > 40) break;
+    } else {
+      okDesde = 0;
+    }
+
+    motorSet((int)(-out), (int)(out));   // out>0 => esquerda (E tras, D frente)
+    delay(1);
+  }
+  motorBrake();
+}
+
+// Avanca exatamente uma celula.
+void andarUmaCelula(const Perfil &pf) {
+  Dist3 d0 = lerDistancias();
+  d0 = lerDistancias();                                  // leitura fresca
+
+  // Se ha parede no fim da proxima celula, usa o frontal como "fim de curso"
+  bool usaFrontal = d0.f < (CELL_MM + FRONT_CENTER_MM + 40);
+
+  float headRef = getAngle();
+  float wallAdj = 0.0f;
+  uint32_t t0 = millis();
+  uint32_t tMax = (uint32_t)(pf.tempoCelulaMs * 1.6f);
+
+  while (true) {
+    uint32_t el = millis() - t0;
+    Dist3 d = lerDistancias();                           // bloqueia ~20ms
+
+    // ---- condicoes de parada ----
+    if (d.f < FRONT_EMERGENCY_MM) break;
+    if (usaFrontal) {
+      if (d.f <= FRONT_CENTER_MM + BRAKE_ADVANCE_MM) break;
+    } else {
+      if (el >= pf.tempoCelulaMs) break;
+    }
+    if (el > tMax) break;                                // seguranca
+
+    // ---- correcao lateral (ajusta o angulo alvo) ----
+    bool pe = d.e < SIDE_WALL_MM;
+    bool pd = d.d < SIDE_WALL_MM;
+    float alvoAdj = 0.0f;
+    if (pe && pd)      alvoAdj = K_WALL * ((float)d.e - (float)d.d);
+    else if (pe)       alvoAdj = K_WALL * 2.0f * ((float)d.e - SIDE_CENTER_MM);
+    else if (pd)       alvoAdj = K_WALL * 2.0f * ((float)SIDE_CENTER_MM - d.d);
+    alvoAdj = constrain(alvoAdj, -WALL_ADJ_MAX_DEG, WALL_ADJ_MAX_DEG);
+    wallAdj += 0.35f * (alvoAdj - wallAdj);              // filtro
+
+    // ---- controle de rumo ----
+    float alvo  = headRef + wallAdj;
+    float steer = KP_HEAD * (alvo - getAngle()) - KD_HEAD * getRate();
+    steer = constrain(steer, -STEER_MAX, STEER_MAX);
+
+    // ---- rampa de aceleracao ----
+    int base = pf.pwm;
+    if (el < RAMPA_MS) base = PWM_MIN_RETA + (pf.pwm - PWM_MIN_RETA) * (int)el / RAMPA_MS;
+
+    // steer>0 => precisa virar a esquerda => roda direita mais rapida
+    motorSet((int)(base - steer), (int)(base + steer));
+  }
+  motorBrake();
+}
+
+// ===========================================================================
+//  LABIRINTO / FLOOD FILL
+// ===========================================================================
+inline bool dentro(int x, int y) { return x >= 0 && x < MAZE && y >= 0 && y < MAZE; }
+inline bool temParede(int x, int y, int d) { return wallMap[x][y] & (1 << d); }
+
+void setParede(int x, int y, int d) {
+  wallMap[x][y] |= (1 << d);
+  int nx = x + DX[d], ny = y + DY[d];
+  if (dentro(nx, ny)) wallMap[nx][ny] |= (1 << ((d + 2) & 3));
+}
+
+void mazeInit() {
+  memset(wallMap, 0, sizeof(wallMap));
+  for (int i = 0; i < MAZE; i++) {          // paredes externas
+    wallMap[i][0]        |= (1 << S);
+    wallMap[i][MAZE - 1] |= (1 << N);
+    wallMap[0][i]        |= (1 << W);
+    wallMap[MAZE - 1][i] |= (1 << E);
+  }
+  setParede(0, 0, E);                        // celula inicial tem parede a leste (padrao)
+  px = 0; py = 0; heading = N;
+}
+
+// Preenche distMap com a distancia (em celulas) ate o alvo.
+void floodFill(bool alvoCentro) {
+  static uint8_t qx[MAZE * MAZE], qy[MAZE * MAZE];
+  int head = 0, tail = 0;
+  memset(distMap, 255, sizeof(distMap));
+
+  if (alvoCentro) {
+    const uint8_t c[4][2] = { {7,7}, {7,8}, {8,7}, {8,8} };
+    for (int i = 0; i < 4; i++) {
+      distMap[c[i][0]][c[i][1]] = 0;
+      qx[tail] = c[i][0]; qy[tail] = c[i][1]; tail++;
+    }
+  } else {
+    distMap[0][0] = 0; qx[tail] = 0; qy[tail] = 0; tail++;
+  }
+
+  while (head < tail) {
+    int x = qx[head], y = qy[head]; head++;
+    for (int d = 0; d < 4; d++) {
+      if (temParede(x, y, d)) continue;
+      int nx = x + DX[d], ny = y + DY[d];
+      if (!dentro(nx, ny) || distMap[nx][ny] != 255) continue;
+      distMap[nx][ny] = distMap[x][y] + 1;
+      qx[tail] = nx; qy[tail] = ny; tail++;
+    }
+  }
+}
+
+// Escolhe a direcao do vizinho com menor distancia.
+// Prioridade em empate: frente, esquerda, direita, tras.
+int escolheDirecao() {
+  int melhor = -1;
+  int melhorD = distMap[px][py];
+  const int ordem[4] = { heading, (heading + 3) & 3, (heading + 1) & 3, (heading + 2) & 3 };
+  for (int i = 0; i < 4; i++) {
+    int d = ordem[i];
+    if (temParede(px, py, d)) continue;
+    int nx = px + DX[d], ny = py + DY[d];
+    if (!dentro(nx, ny)) continue;
+    if (distMap[nx][ny] < melhorD) { melhorD = distMap[nx][ny]; melhor = d; }
+  }
+  return melhor;
+}
+
+// Le as 3 paredes da celula atual (rato parado no centro) e atualiza o mapa.
+void leParedes() {
+  lerDistancias(); lerDistancias();            // descarta leituras velhas
+  uint32_t se = 0, sf = 0, sd = 0;
+  for (int i = 0; i < 3; i++) {
+    Dist3 d = lerDistancias();
+    se += d.e; sf += d.f; sd += d.d;
+  }
+  uint16_t e = se / 3, f = sf / 3, d = sd / 3;
+
+  if (e < SIDE_WALL_MM)  setParede(px, py, (heading + 3) & 3);
+  if (f < FRONT_WALL_MM) setParede(px, py, heading);
+  if (d < SIDE_WALL_MM)  setParede(px, py, (heading + 1) & 3);
+
+#if DEBUG_SERIAL
+  Serial.printf("(%d,%d) h=%d  E=%u F=%u D=%u\n", px, py, heading, e, f, d);
+#endif
+}
+
+void virarPara(int dirAlvo) {
+  int diff = (dirAlvo - heading) & 3;
+  if      (diff == 1) girarPor(-90.0f);   // direita
+  else if (diff == 3) girarPor( 90.0f);   // esquerda
+  else if (diff == 2) girarPor(180.0f);   // meia-volta
+  heading = dirAlvo;
+}
+
+void printMaze() {
+#if DEBUG_SERIAL
+  for (int y = MAZE - 1; y >= 0; y--) {
+    for (int x = 0; x < MAZE; x++) {
+      if (x == px && y == py) Serial.print("  **");
+      else Serial.printf("%4d", distMap[x][y]);
+    }
+    Serial.println();
+  }
+  Serial.println();
+#endif
+}
+
+// ===========================================================================
+//  MAQUINA DE ESTADOS DO LABIRINTO
+// ===========================================================================
+enum Fase { BUSCA_CENTRO, VOLTA_INICIO, CORRIDA_FINAL, FIM };
+Fase fase = BUSCA_CENTRO;
+
+bool noCentro() { return (px == 7 || px == 8) && (py == 7 || py == 8); }
+bool noInicio() { return px == 0 && py == 0; }
+
+void mazeStep() {
+  leParedes();
+
+  if (fase == BUSCA_CENTRO && noCentro()) {
+    fase = VOLTA_INICIO;
+    Serial.println(">> Centro alcancado. Voltando ao inicio...");
+    ledBlink(3, 100);
+  } else if (fase == VOLTA_INICIO && noInicio()) {
+    fase = CORRIDA_FINAL;
+    Serial.println(">> Inicio alcancado. Corrida final em 3s...");
+    motorBrake();
+    ledBlink(6, 250);
+  } else if (fase == CORRIDA_FINAL && noCentro()) {
+    fase = FIM;
+  }
+
+  if (fase == FIM) {
+    motorBrake();
+    Serial.println(">> FIM");
+    while (true) ledBlink(1, 500);
+  }
+
+  floodFill(fase != VOLTA_INICIO);
+  printMaze();
+
+  int d = escolheDirecao();
+  if (d < 0) erroFatal("Sem caminho! Mapa inconsistente (parede falsa?).");
+
+  virarPara(d);
+  andarUmaCelula(fase == CORRIDA_FINAL ? PERFIL_RAPIDO : PERFIL_BUSCA);
+  px += DX[heading];
+  py += DY[heading];
+}
+
+// ===========================================================================
+//  SETUP / LOOP
+// ===========================================================================
+void esperaBotao() {
+  while (digitalRead(PIN_BTN) == HIGH) {
+    digitalWrite(PIN_LED, (millis() / 300) & 1);
+    delay(10);
+  }
+  digitalWrite(PIN_LED, HIGH);
+  delay(500);                                // tempo para soltar o dedo
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_LED, OUTPUT);
+  pinMode(PIN_BTN, INPUT_PULLUP);
+
+  motorInit();
+
+  if (!sensoresInit()) erroFatal("Falha ao iniciar VL53L0X (confira XSHUT/I2C).");
+  if (!mpuInit())      erroFatal("Falha ao iniciar MPU6050 (confira Wire1).");
+  Serial.println("Sensores OK. Pressione o botao para calibrar e iniciar.");
+
+#if MODO == 1
+  return;
+#endif
+
+  esperaBotao();
+  delay(1500);
+  Serial.println("Calibrando gyro... NAO MOVA o rato.");
+  mpuCalibrar();
+  xTaskCreatePinnedToCore(gyroTask, "gyro", 4096, nullptr, 3, nullptr, 0);
+
+  ledBlink(3, 150);
+  delay(1000);
+
+  mazeInit();
+}
+
+void loop() {
+#if MODO == 1
+  // Teste dos sensores: abra o Serial Monitor
+  Dist3 d = lerDistancias();
+  Serial.printf("E=%4u  F=%4u  D=%4u\n", d.e, d.f, d.d);
+  delay(100);
+
+#elif MODO == 2
+  // Teste de giros: esquerda, direita, meia-volta
+  Serial.println("Giro +90"); girarPor(90);  delay(1000);
+  Serial.println("Giro -90"); girarPor(-90); delay(1000);
+  Serial.println("Giro 180"); girarPor(180); delay(1000);
+  Serial.printf("Angulo final: %.2f\n", getAngle());
+  while (true) delay(1000);
+
+#elif MODO == 3
+  // Teste de reta: 5 celulas (meca a distancia e ajuste tempoCelulaMs)
+  for (int i = 0; i < 5; i++) andarUmaCelula(PERFIL_BUSCA);
+  while (true) delay(1000);
+
+#else
+  mazeStep();
+#endif
+}
